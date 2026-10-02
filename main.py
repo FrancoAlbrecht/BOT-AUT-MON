@@ -2,6 +2,7 @@
 Servicio: CCMA - Cuenta Corriente de Monotributistas y Autónomos
 """
 import os
+import sys
 import time
 import random
 import shutil
@@ -15,7 +16,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.action_chains import ActionChains
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoSuchElementException
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, WebDriverException
 from webdriver_manager.chrome import ChromeDriverManager
 import pyautogui  # Para manejo de ventanas de Windows (descargas)
 
@@ -53,7 +54,10 @@ class Config:
     # False = Modo producción (genera VEP y descarga PDF real)
     # ═══════════════════════════════════════════════════════════════
     MODO_MANTENIMIENTO = False  # ⚠️ Cambiar a False para producción
-    
+
+    # Registro de VEPs generados (protección contra duplicados entre corridas)
+    REGISTRO_VEPS = BASE_DIR / "logs" / "registro_veps.jsonl"
+
     @classmethod
     def init_folders(cls):
         """Crea las carpetas necesarias"""
@@ -174,28 +178,53 @@ def print_cliente_header(index, total, cliente, tipo, fecha_hasta, cuit):
     print(f"   {Colors.BRIGHT_BLACK}│{Colors.RESET} 🏷️  Tipo:       {tipo_color}{Colors.BOLD}{tipo}{Colors.RESET} - {tipo_desc}")
     print(f"{Colors.BRIGHT_CYAN}{'━' * 70}{Colors.RESET}")
 
-def esperar_descarga(carpeta, extension=".pdf", timeout=60):
-    """Espera a que se complete una descarga"""
+def listar_veps_descargados(carpeta, extension=".pdf"):
+    """Devuelve el conjunto de PDFs de VEP de AFIP presentes en la carpeta"""
+    return set(Path(carpeta).glob(f"afip_vep_cuit_*{extension}"))
+
+def esperar_descarga(carpeta, cuits_validos, previos, extension=".pdf", timeout=60):
+    """Espera la descarga del VEP del cliente actual.
+
+    Solo acepta un PDF que no existía antes del click en 'Descargar VEP' (previos)
+    y cuyo CUIT en el nombre (afip_vep_cuit_XXXXXXXXXXX_nrovep_YYYYY.pdf) sea del cliente.
+    """
     download_path = Path(carpeta)
     start = time.time()
-    
-    log(f"Esperando descarga en {carpeta}...")
-    
+
+    log(f"Esperando descarga en {carpeta} (CUIT {'/'.join(sorted(cuits_validos))})...")
+
     while time.time() - start < timeout:
-        files = list(download_path.glob(f"*{extension}"))
-        complete = [f for f in files if not any(str(f).endswith(t) for t in ['.crdownload', '.tmp', '.part'])]
-        
-        if complete:
-            latest = max(complete, key=lambda f: f.stat().st_mtime)
+        nuevos = listar_veps_descargados(download_path, extension) - previos
+        for f in nuevos:
+            cuit_archivo = f.name[len("afip_vep_cuit_"):].split('_')[0]
+            if cuit_archivo not in cuits_validos:
+                log(f"⚠ Ignorando PDF de otro CUIT: {f.name}", "WARNING")
+                previos.add(f)
+        candidatos = [f for f in nuevos
+                      if f.name[len("afip_vep_cuit_"):].split('_')[0] in cuits_validos]
+
+        if candidatos:
+            latest = max(candidatos, key=lambda f: f.stat().st_mtime)
             log(f"Archivo descargado: {latest.name}")
             return latest
         time.sleep(1)
-    
+
     log("Timeout esperando descarga", "ERROR")
     return None
 
 def mover_y_renombrar(archivo_origen, nombre_nuevo):
-    """Mueve archivo a carpeta output y renombra"""
+    """Mueve archivo a carpeta output y renombra.
+
+    Nunca pisa un PDF existente. Si Windows mantiene el archivo bloqueado y no se
+    puede mover, lo copia (el original queda en Descargas).
+    """
+    destino = Config.OUTPUT_DIR / nombre_nuevo
+    n = 2
+    while destino.exists():
+        cliente_parte, cuit_parte = Path(nombre_nuevo).stem.rsplit('_', 1)
+        destino = Config.OUTPUT_DIR / f"{cliente_parte}_({n})_{cuit_parte}.pdf"
+        n += 1
+
     max_intentos = 5
     for intento in range(max_intentos):
         try:
@@ -203,18 +232,67 @@ def mover_y_renombrar(archivo_origen, nombre_nuevo):
             if intento > 0:
                 time.sleep(2 * intento)  # 2s, 4s, 6s, 8s
                 log(f"Reintento {intento + 1}/{max_intentos} moviendo archivo...", "WARNING")
-            
-            destino = Config.OUTPUT_DIR / nombre_nuevo
+
             shutil.move(str(archivo_origen), str(destino))
-            log(f"Archivo guardado: {nombre_nuevo}")
+            log(f"Archivo guardado: {destino.name}")
             return destino
         except Exception as e:
-            if intento == max_intentos - 1:
-                log(f"Error moviendo archivo después de {max_intentos} intentos: {e}", "ERROR")
-                return None
-            else:
-                log(f"Archivo en uso, esperando... ({e})", "WARNING")
-    return None
+            log(f"Archivo en uso, esperando... ({e})", "WARNING")
+
+    # Último recurso: copiar (la lectura suele estar permitida aunque el archivo esté bloqueado)
+    try:
+        shutil.copy2(str(archivo_origen), str(destino))
+        log(f"Archivo copiado (el original quedó en Descargas): {destino.name}", "WARNING")
+        return destino
+    except Exception as e:
+        log(f"Error guardando archivo después de {max_intentos} intentos: {e}", "ERROR")
+        return None
+
+# ============================================================================
+# REGISTRO DE VEPS (evita generar dos veces el mismo VEP)
+# ============================================================================
+# Estados: EN_CURSO (se empezó a generar), GENERADO (PDF guardado),
+#          REVISAR (se generó o pudo generarse, pero algo falló después)
+# Cualquier estado distinto de vacío bloquea volver a generar ese CUIT/tipo/período.
+
+def clave_vep(cuit, tipo, periodo):
+    return f"{cuit}|{tipo}|{periodo}"
+
+def cargar_registro_veps():
+    """Devuelve {clave: último registro} leyendo el registro de VEPs"""
+    import json
+    registro = {}
+    if Config.REGISTRO_VEPS.exists():
+        with open(Config.REGISTRO_VEPS, encoding='utf-8') as f:
+            for linea in f:
+                linea = linea.strip()
+                if linea:
+                    r = json.loads(linea)
+                    registro[clave_vep(r['cuit'], r['tipo'], r['periodo'])] = r
+    return registro
+
+def registrar_vep(cliente, cuit, tipo, periodo, estado, detalle=""):
+    """Agrega una línea al registro de VEPs (append-only, se escribe al disco inmediatamente)"""
+    import json
+    Config.REGISTRO_VEPS.parent.mkdir(parents=True, exist_ok=True)
+    r = {
+        'fecha': datetime.now().isoformat(timespec='seconds'),
+        'cliente': cliente, 'cuit': cuit, 'tipo': tipo, 'periodo': periodo,
+        'estado': estado, 'detalle': detalle,
+    }
+    with open(Config.REGISTRO_VEPS, 'a', encoding='utf-8') as f:
+        f.write(json.dumps(r, ensure_ascii=False) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+def guardar_excel(df):
+    """Guarda el Excel de clientes; si está abierto avisa sin cortar la ejecución"""
+    try:
+        df.to_excel(Config.EXCEL_PATH, index=False)
+        return True
+    except Exception as e:
+        log(f"⚠ No se pudo guardar el Excel (¿está abierto?): {e}", "WARNING")
+        return False
 
 def human_delay(min_sec=0.3, max_sec=0.8):
     """Delay aleatorio para simular comportamiento humano"""
@@ -285,6 +363,12 @@ def convertir_periodo_a_formato(periodo):
         if isinstance(periodo, str):
             periodo_str = periodo.strip()
             
+            # Formato MM-AAAA (ej: 08-2026)
+            if '-' in periodo_str and len(periodo_str) <= 7:
+                partes = periodo_str.split('-')
+                if len(partes) == 2 and len(partes[0]) <= 2 and len(partes[1]) == 4:
+                    return f"{partes[0].zfill(2)}/{partes[1]}"
+            
             # Si ya está en formato MM/AAAA (4-7 caracteres con /)
             if '/' in periodo_str and len(periodo_str) <= 7:
                 partes = periodo_str.split('/')
@@ -315,6 +399,37 @@ def convertir_periodo_a_formato(periodo):
         log(f"Error convirtiendo período: {e}", "WARNING")
         return None
 
+def verificar_error_conexion(driver):
+    """
+    Verifica si hay error de conexión o sesión expirada
+    
+    Returns:
+        tuple: (tiene_error, tipo_error)
+            tiene_error: bool
+            tipo_error: 'conexion', 'sesion_expirada', None
+    """
+    try:
+        # Verificar error de conexión en el título de la página
+        titulo = driver.title.lower()
+        if "no se puede acceder" in titulo or "err_connection" in titulo:
+            return (True, 'conexion')
+        
+        # Verificar si hay mensaje de sesión expirada
+        try:
+            driver.find_element(By.XPATH, "//*[contains(text(), 'sesión expiró') or contains(text(), 'sesion expiró')]")
+            return (True, 'sesion_expirada')
+        except:
+            pass
+        
+        # Verificar URL de error
+        url_actual = driver.current_url
+        if "chrome-error://" in url_actual or "data:text/html,chromewebdata" in url_actual:
+            return (True, 'conexion')
+        
+        return (False, None)
+    except:
+        return (False, None)
+
 # ============================================================================
 # CLASE PRINCIPAL DEL BOT
 # ============================================================================
@@ -336,7 +451,9 @@ class BotVEP:
             prefs = {
                 "download.default_directory": Config.DOWNLOAD_FOLDER,
                 "download.prompt_for_download": False,
-                "plugins.always_open_pdf_externally": True
+                "download.open_pdf_in_system_reader": False,  # NO abrir PDF automáticamente
+                "plugins.always_open_pdf_externally": True,   # Descargar directamente (no en navegador)
+                "pdfjs.disabled": True                        # Desactivar visor interno de Chrome
             }
             chrome_options.add_experimental_option("prefs", prefs)
             
@@ -347,6 +464,12 @@ class BotVEP:
             chrome_options.add_argument("--disable-blink-features=AutomationControlled")
             
             service = Service(ChromeDriverManager().install())
+            driver_path = service.path
+            if driver_path and not str(driver_path).endswith(".exe"):
+                # Fallback: webdriver-manager cache corrupto (bug en versiones < 4.0.2)
+                exe = Path(driver_path).parent / "chromedriver.exe"
+                if exe.exists():
+                    service = Service(str(exe))
             self.driver = webdriver.Chrome(service=service, options=chrome_options)
             self.driver.implicitly_wait(2)  # Reducido para mayor velocidad
             self.wait = WebDriverWait(self.driver, Config.WAIT_TIMEOUT)
@@ -427,67 +550,145 @@ class BotVEP:
         Paso 1: Ingresar CUIT → Click "Siguiente"
         Paso 2: Ingresar Clave Fiscal → Click "Ingresar"
         """
-        try:
-            log(f"🔐 Accediendo al portal ARCA...", "INFO")
-            self.driver.get(Config.ARCA_URL)
-            
-            # Esperar que la página cargue completamente
-            self.wait.until(EC.presence_of_element_located((By.ID, "F1:username")))
-            human_delay(0.5, 1.0)
-            
-            # PASO 1: Ingresar CUIT
-            log("📝 Ingresando CUIT...", "INFO")
-            
-            # Esperar explícitamente a que el campo esté visible
-            campo_cuit = self.wait.until(
-                EC.visibility_of_element_located((By.ID, "F1:username"))
-            )
-            campo_cuit.clear()
-            campo_cuit.send_keys(cuit)
-            log(f"✓ CUIT ingresado", "SUCCESS")
-            
-            human_delay(0.3, 0.6)
-            
-            # Click en botón "Siguiente"
-            if not self.wait_and_click(By.ID, "F1:btnSiguiente"):
-                log("Error en botón Siguiente", "ERROR")
+        max_reintentos = 3
+        for intento in range(max_reintentos):
+            try:
+                if intento > 0:
+                    delay = 20 * intento  # 20s, 40s (más tiempo para evitar bloqueos)
+                    log(f"⏳ Esperando {delay} segundos antes de reintentar login...", "WARNING")
+                    time.sleep(delay)
+                    log(f"🔄 Reintento {intento + 1}/{max_reintentos} de login", "WARNING")
+                else:
+                    # Delay aleatorio inicial para parecer más humano
+                    import random
+                    delay_inicial = random.uniform(3, 8)  # 3-8 segundos
+                    log(f"⏳ Delay inicial aleatorio: {delay_inicial:.1f} segundos...", "INFO")
+                    time.sleep(delay_inicial)
+                
+                log(f"🔐 Accediendo al portal ARCA...", "INFO")
+                self.driver.get(Config.ARCA_URL)
+                
+                # Verificar si hay error de conexión inmediatamente
+                time.sleep(2)
+                tiene_error, tipo_error = verificar_error_conexion(self.driver)
+                if tiene_error:
+                    log(f"⚠️ Error de {tipo_error} detectado al cargar página", "WARNING")
+                    if intento < max_reintentos - 1:
+                        continue
+                    else:
+                        log(f"❌ No se pudo acceder después de {max_reintentos} intentos", "ERROR")
+                        return False
+                
+                # Esperar que la página cargue completamente
+                self.wait.until(EC.presence_of_element_located((By.ID, "F1:username")))
+                human_delay(0.5, 1.0)
+                
+                # PASO 1: Ingresar CUIT
+                log("📝 Ingresando CUIT...", "INFO")
+                
+                # Esperar explícitamente a que el campo esté visible
+                campo_cuit = self.wait.until(
+                    EC.visibility_of_element_located((By.ID, "F1:username"))
+                )
+                campo_cuit.clear()
+                campo_cuit.send_keys(cuit)
+                log(f"✓ CUIT ingresado", "SUCCESS")
+                
+                human_delay(0.3, 0.6)
+                
+                # Click en botón "Siguiente"
+                if not self.wait_and_click(By.ID, "F1:btnSiguiente"):
+                    log("Error en botón Siguiente", "ERROR")
+                    if intento < max_reintentos - 1:
+                        continue
+                    return False
+                
+                # Esperar a que aparezca el campo de password
+                self.wait.until(EC.visibility_of_element_located((By.ID, "F1:password")))
+                human_delay(0.4, 0.7)
+                
+                # PASO 2: Ingresar Clave Fiscal
+                log("🔑 Ingresando Clave Fiscal...", "INFO")
+                
+                # Esperar explícitamente a que el campo de password esté visible
+                campo_password = self.wait.until(
+                    EC.visibility_of_element_located((By.ID, "F1:password"))
+                )
+                campo_password.clear()
+                campo_password.send_keys(password)
+                log("✓ Clave Fiscal ingresada", "SUCCESS")
+                
+                human_delay(0.3, 0.6)
+                
+                # Click en botón "Ingresar"
+                if not self.wait_and_click(By.ID, "F1:btnIngresar"):
+                    log("Error en botón Ingresar", "ERROR")
+                    if intento < max_reintentos - 1:
+                        continue
+                    return False
+                
+                # Esperar que cargue el dashboard (buscar elemento del buscador)
+                self.wait.until(EC.presence_of_element_located((By.ID, "buscadorInput")))
+                human_delay(0.5, 1.0)
+                
+                # Verificar si hubo error después del login
+                tiene_error, tipo_error = verificar_error_conexion(self.driver)
+                if tiene_error:
+                    log(f"⚠️ Error de {tipo_error} detectado después del login", "WARNING")
+                    if intento < max_reintentos - 1:
+                        continue
+                    else:
+                        return False
+                
+                # Delegación si es necesario
+                if cuit_representado:
+                    log(f"👥 Delegando a CUIT representado: {cuit_representado}", "INFO")
+                
+                log("✓ Login exitoso", "SUCCESS")
+                return True
+                
+            except WebDriverException as e:
+                error_msg = str(e).lower()
+                if "err_connection_reset" in error_msg or "connection reset" in error_msg:
+                    log(f"⚠️ Error de conexión (ERR_CONNECTION_RESET)", "WARNING")
+                    if intento < max_reintentos - 1:
+                        # Recrear driver antes de reintentar
+                        try:
+                            if self.driver:
+                                self.driver.quit()
+                        except:
+                            pass
+                        self._init_driver()
+                        continue
+                    else:
+                        log(f"❌ No se pudo conectar después de {max_reintentos} intentos", "ERROR")
+                        return False
+                elif "invalid session id" in error_msg:
+                    log(f"⚠️ Sesión de navegador perdida, recreando driver...", "WARNING")
+                    if intento < max_reintentos - 1:
+                        # Recrear driver
+                        try:
+                            if self.driver:
+                                self.driver.quit()
+                        except:
+                            pass
+                        self._init_driver()
+                        continue
+                    else:
+                        log(f"❌ No se pudo reconectar después de {max_reintentos} intentos", "ERROR")
+                        return False
+                else:
+                    log(f"Error WebDriver en login: {e}", "ERROR")
+                    if intento < max_reintentos - 1:
+                        continue
+                    return False
+            except Exception as e:
+                log(f"Error en login: {e}", "ERROR")
+                if intento < max_reintentos - 1:
+                    continue
                 return False
-            
-            # Esperar a que aparezca el campo de password
-            self.wait.until(EC.visibility_of_element_located((By.ID, "F1:password")))
-            human_delay(0.4, 0.7)
-            
-            # PASO 2: Ingresar Clave Fiscal
-            log("🔑 Ingresando Clave Fiscal...", "INFO")
-            
-            # Esperar explícitamente a que el campo de password esté visible
-            campo_password = self.wait.until(
-                EC.visibility_of_element_located((By.ID, "F1:password"))
-            )
-            campo_password.clear()
-            campo_password.send_keys(password)
-            log("✓ Clave Fiscal ingresada", "SUCCESS")
-            
-            human_delay(0.3, 0.6)
-            
-            # Click en botón "Ingresar"
-            if not self.wait_and_click(By.ID, "F1:btnIngresar"):
-                log("Error en botón Ingresar", "ERROR")
-                return False
-            
-            # Esperar que cargue el dashboard (buscar elemento del buscador)
-            self.wait.until(EC.presence_of_element_located((By.ID, "buscadorInput")))
-            human_delay(0.5, 1.0)
-            
-            # Delegación si es necesario
-            if cuit_representado:
-                log(f"👥 Delegando a CUIT representado: {cuit_representado}", "INFO")
-            
-            log("✓ Login exitoso", "SUCCESS")
-            return True
-        except Exception as e:
-            log(f"Error en login: {e}", "ERROR")
-            return False
+        
+        return False
     
     def buscar_servicio_ccma(self):
         """
@@ -500,6 +701,12 @@ class BotVEP:
         4. El servicio se abre en una nueva pestaña
         """
         try:
+            # Verificar si hay error de conexión
+            tiene_error, tipo_error = verificar_error_conexion(self.driver)
+            if tiene_error:
+                log(f"⚠️ Error de {tipo_error} detectado antes de buscar CCMA", "ERROR")
+                return False
+            
             log("🔍 Buscando servicio CCMA...", "INFO")
             
             # Esperar que el buscador esté listo y hacer scroll hacia él
@@ -695,9 +902,22 @@ class BotVEP:
             
             log(f"📅 Configurando período HASTA: {fecha_hasta}", "INFO")
             
-            # Esperar a que la página CCMA esté cargada
-            self.wait.until(EC.presence_of_element_located((By.TAG_NAME, "body")))
-            human_delay(0.3, 0.6)  # Optimizado
+            # Esperar a que la página CCMA esté COMPLETAMENTE cargada
+            log("⏳ Esperando carga completa de la página CCMA...", "INFO")
+            time.sleep(3)  # Espera fija para que cargue la página
+            
+            # Verificar si hay error de conexión
+            tiene_error, tipo_error = verificar_error_conexion(self.driver)
+            if tiene_error:
+                log(f"⚠️ Error de {tipo_error} en página CCMA", "ERROR")
+                return False
+            
+            # Esperar específicamente por el formulario de filtros
+            try:
+                self.wait.until(EC.presence_of_element_located((By.TAG_NAME, "form")))
+                time.sleep(1)  # Dar más tiempo para que los inputs se renderizen
+            except:
+                log("⚠️ No se encontró formulario en página CCMA", "WARNING")
             
             # SOLO llenar el campo FECHA HASTA (PERIODO HASTA)
             # NO tocar FECHA DESDE, ya tiene valor por defecto
@@ -707,26 +927,43 @@ class BotVEP:
                 selectores_hasta = [
                     (By.XPATH, "//td[contains(text(), 'PERIODO HASTA')]/following-sibling::td//input"),
                     (By.XPATH, "//label[contains(text(), 'PERIODO HASTA')]/following::input[1]"),
+                    (By.XPATH, "//span[contains(text(), 'PERIODO HASTA')]/following::input[1]"),
+                    (By.XPATH, "//th[contains(text(), 'PERIODO HASTA')]/following::input[1]"),
+                    (By.XPATH, "//input[contains(@id, 'hasta')]"),
+                    (By.XPATH, "//input[contains(@name, 'hasta')]"),
                     (By.XPATH, "//input[@type='text' and contains(@name, 'hasta')]"),
                     (By.XPATH, "(//input[@type='text'])[2]"),  # Segundo input de texto
+                    (By.XPATH, "//input[@maxlength='7']"),  # Campos de fecha suelen tener maxlength=7 (MM/AAAA)
                 ]
                 
                 campo_hasta = None
                 for by, selector in selectores_hasta:
                     try:
-                        campo_hasta = self.driver.find_element(by, selector)
-                        if campo_hasta:
+                        campos = self.driver.find_elements(by, selector)
+                        if campos:
+                            campo_hasta = campos[0]
+                            log(f"✓ Campo PERIODO HASTA encontrado con selector: {selector}", "SUCCESS")
                             break
                     except:
                         continue
                 
                 if campo_hasta:
+                    # Hacer visible el campo si está oculto
+                    self.driver.execute_script("arguments[0].scrollIntoView(true);", campo_hasta)
+                    time.sleep(0.5)
+                    
                     campo_hasta.clear()
                     campo_hasta.send_keys(fecha_hasta)
                     log(f"✓ PERIODO HASTA: {fecha_hasta}", "SUCCESS")
-                    human_delay(0.3, 0.5)  # Reducido para ser más rápido
+                    human_delay(0.3, 0.5)
                 else:
-                    log("⚠ No se encontró campo PERIODO HASTA", "WARNING")
+                    log("⚠ No se encontró campo PERIODO HASTA después de intentar todos los selectores", "WARNING")
+                    # Guardar screenshot para debug
+                    try:
+                        self.driver.save_screenshot(str(Config.OUTPUT_DIR / "error_periodo_hasta.png"))
+                        log("📷 Screenshot guardado en error_periodo_hasta.png", "INFO")
+                    except:
+                        pass
                     return False
             except Exception as e:
                 log(f"⚠ Error ingresando PERIODO HASTA: {e}", "WARNING")
@@ -1099,11 +1336,13 @@ class BotVEP:
                     'PAGO CON QR': 'Pago con QR',
                     'PAGAR': 'pagar',
                     'LINK': 'pagar',
+                    'RED LINK': 'pagar',
                     'BANELCO': 'pagoMisCuentas',
+                    'PAGO MIS CUENTAS': 'pagoMisCuentas',
                     'INTERBANKING': 'INTERBANKING',
                     'XNGROUP': 'XNgroup'
                 }
-                
+
                 # Mapeo Web → IDs
                 mapeo_ids = {
                     'Pago con QR': '0',
@@ -1136,7 +1375,9 @@ class BotVEP:
                 'PAGO CON QR': 'Pago con QR',
                 'PAGAR': 'pagar',
                 'LINK': 'pagar',
+                'RED LINK': 'pagar',
                 'BANELCO': 'pagoMisCuentas',
+                'PAGO MIS CUENTAS': 'pagoMisCuentas',
                 'INTERBANKING': 'INTERBANKING',
                 'XNGROUP': 'XNgroup'
             }
@@ -1185,32 +1426,63 @@ class BotVEP:
             # PASO 4: Buscar el botón por ID usando múltiples estrategias
             boton_encontrado = False
             boton_pago = None
+            estrategia_usada = ""
 
-            # Estrategia 1: Buscar por ID exacto del input
+            # Estrategia 1: Buscar el botón que contiene la imagen con ese ID (MEJOR OPCIÓN)
             if not boton_encontrado:
                 try:
                     boton_pago = self.driver.find_element(
                         By.XPATH,
-                        f"//input[@id='{id_metodo}'][@type='image']"
+                        f"//button[.//img[@id='{id_metodo}']]"
                     )
-                    log(f"✓ Botón encontrado con estrategia 1 (input por ID)", "SUCCESS")
+                    log(f"✓ Botón encontrado (button con img ID '{id_metodo}')", "SUCCESS")
                     boton_encontrado = True
+                    estrategia_usada = "button con img"
                 except:
                     pass
 
-            # Estrategia 2: Buscar el botón que contiene el input con ese ID
+            # Estrategia 2: Buscar imagen y obtener su botón padre
+            if not boton_encontrado:
+                try:
+                    img = self.driver.find_element(
+                        By.XPATH,
+                        f"//img[@id='{id_metodo}']"
+                    )
+                    # Obtener el botón padre
+                    boton_pago = img.find_element(By.XPATH, "./ancestor::button")
+                    log(f"✓ Botón encontrado (img ID '{id_metodo}' → botón padre)", "SUCCESS")
+                    boton_encontrado = True
+                    estrategia_usada = "img → parent button"
+                except:
+                    pass
+
+            # Estrategia 3: Buscar el botón que contiene el input con ese ID (fallback antiguo)
             if not boton_encontrado:
                 try:
                     boton_pago = self.driver.find_element(
                         By.XPATH,
                         f"//button[.//input[@id='{id_metodo}']]"
                     )
-                    log(f"✓ Botón encontrado con estrategia 2 (button contenedor)", "SUCCESS")
+                    log(f"✓ Botón encontrado (button con input ID '{id_metodo}')", "SUCCESS")
                     boton_encontrado = True
+                    estrategia_usada = "button con input"
                 except:
                     pass
 
-            # Estrategia 3: Buscar por posición si conocemos el orden
+            # Estrategia 4: Buscar por ID exacto del input (fallback antiguo)
+            if not boton_encontrado:
+                try:
+                    boton_pago = self.driver.find_element(
+                        By.XPATH,
+                        f"//input[@id='{id_metodo}'][@type='image']"
+                    )
+                    log(f"✓ Botón encontrado (input ID '{id_metodo}')", "SUCCESS")
+                    boton_encontrado = True
+                    estrategia_usada = "input directo"
+                except:
+                    pass
+
+            # Estrategia 5: Buscar por posición si conocemos el orden
             if not boton_encontrado:
                 try:
                     posiciones = {
@@ -1220,10 +1492,11 @@ class BotVEP:
                     if posicion:
                         boton_pago = self.driver.find_element(
                             By.XPATH,
-                            f"(//div[@class='col form-group']//input[@type='image'])[{posicion}]"
+                            f"(//button[.//img[@id]])[{posicion}]"
                         )
-                        log(f"✓ Botón encontrado con estrategia 3 (por posición)", "SUCCESS")
+                        log(f"✓ Botón encontrado (posición {posicion})", "SUCCESS")
                         boton_encontrado = True
+                        estrategia_usada = f"posición {posicion}"
                 except:
                     pass
 
@@ -1644,8 +1917,11 @@ class BotVEP:
                         boton_encontrado = True
                         log("✓ Click en GENERAR VEP O QR exitoso", "SUCCESS")
                         break
-                except:
-                    continue
+                except Exception as e:
+                    # El botón se encontró pero el click falló: puede haberse ejecutado igual.
+                    # No probar otro selector para no generar el VEP dos veces.
+                    log(f"❌ Error haciendo click en GENERAR VEP O QR: {e}", "ERROR")
+                    return False
             
             if not boton_encontrado:
                 log("❌ No se encontró el botón GENERAR VEP O QR", "ERROR")
@@ -1698,8 +1974,24 @@ class BotVEP:
 # FUNCIÓN PRINCIPAL
 # ============================================================================
 
+def datos_vep(fila):
+    """Devuelve (cuit del VEP, tipo, período MM/AAAA) de una fila del Excel"""
+    cuit_ingreso = str(int(fila['CUIT para ingresar'])).strip()
+    cuit_vep = str(int(fila['CUIT representado'])).strip() if pd.notna(fila.get('CUIT representado')) else cuit_ingreso
+    tipo = str(fila['Tipo']).strip().upper() if pd.notna(fila.get('Tipo')) else 'MON'
+    periodo = convertir_periodo_a_formato(fila.get('Periodo')) or calcular_fecha_hasta(tipo)
+    return cuit_vep, tipo, periodo
+
+def vep_ya_registrado(fila):
+    """Devuelve el registro previo si ese CUIT/tipo/período ya tiene un VEP iniciado o generado"""
+    try:
+        return cargar_registro_veps().get(clave_vep(*datos_vep(fila)))
+    except (ValueError, TypeError):
+        return None  # Fila con datos inválidos: procesar_cliente informa el error
+
 def procesar_cliente(bot, fila, index, df, total_clientes):
     """Procesa un cliente individual"""
+    vep_iniciado = False  # True desde el click en GENERAR VEP: a partir de ahí nunca se reintenta solo
     try:
         cliente = str(fila['Cliente']).strip()
         cuit_ingreso = str(int(fila['CUIT para ingresar'])).replace('-', '').strip()
@@ -1708,9 +2000,14 @@ def procesar_cliente(bot, fila, index, df, total_clientes):
         tipo = str(fila['Tipo']).strip().upper() if pd.notna(fila.get('Tipo')) else 'MON'
         forma_pago = str(fila['Forma de pago']).strip().upper() if pd.notna(fila.get('Forma de pago')) else 'INTERBANKING'
         
-        # 🎯 FORZAR PERÍODO 05/2026 PARA TODOS LOS CLIENTES
-        fecha_hasta = "05/2026"
-        log(f"⚡ PERÍODO FORZADO: {fecha_hasta}", "INFO")
+        # Período: priorizar columna Excel; si falta, calcular según tipo (AUT=mes anterior, MON=mes actual)
+        periodo_excel = convertir_periodo_a_formato(fila.get('Periodo'))
+        if periodo_excel:
+            fecha_hasta = periodo_excel
+            log(f"Período desde Excel: {fecha_hasta}", "INFO")
+        else:
+            fecha_hasta = calcular_fecha_hasta(tipo)
+            log(f"Período calculado por tipo {tipo}: {fecha_hasta}", "INFO")
         
         # Encabezado decorado del cliente
         print_cliente_header(index, total_clientes, cliente, tipo, fecha_hasta, cuit_ingreso)
@@ -1761,6 +2058,7 @@ def procesar_cliente(bot, fila, index, df, total_clientes):
             # Cliente sin obligaciones pendientes - marcar como exitoso
             log("✓ Cliente procesado: SIN OBLIGACIONES PENDIENTES", "SUCCESS")
             df.at[index, 'Error'] = "Sin obligaciones"
+            df.at[index, 'Estado'] = f"SIN OBLIGACIONES {fecha_hasta}"
             print(f"{Colors.BRIGHT_BLUE}╰{'─' * 68}╯{Colors.RESET}")
             
             # Mostrar mensaje de éxito
@@ -1777,6 +2075,15 @@ def procesar_cliente(bot, fila, index, df, total_clientes):
         # 6. Generar VEP (PRIMERO - hacer clic en botón GENERAR VEP O QR)
         print(f"\n{Colors.BRIGHT_BLUE}╭{'─' * 68}╮{Colors.RESET}")
         log("PASO 6/9: Generando VEP...", "STEP")
+
+        # Control final contra duplicados (se relee el registro del disco justo antes de generar)
+        cuit_vep = cuit_representado or cuit_ingreso
+        previo = cargar_registro_veps().get(clave_vep(cuit_vep, tipo, fecha_hasta))
+        if previo:
+            raise Exception(f"VEP ya registrado ({previo['estado']} el {previo['fecha']}) - no se genera de nuevo")
+        registrar_vep(cliente, cuit_vep, tipo, fecha_hasta, "EN_CURSO")
+        vep_iniciado = True
+
         if not bot.confirmar_vep():
             raise Exception("Error generando VEP")
         print(f"{Colors.BRIGHT_BLUE}╰{'─' * 68}╯{Colors.RESET}")
@@ -1791,25 +2098,31 @@ def procesar_cliente(bot, fila, index, df, total_clientes):
         # 8. Descargar PDF
         print(f"\n{Colors.BRIGHT_BLUE}╭{'─' * 68}╮{Colors.RESET}")
         log("PASO 8/9: Descargando PDF...", "STEP")
+        pdfs_previos = listar_veps_descargados(Config.DOWNLOAD_FOLDER)
         if not bot.descargar_vep_pdf():
             raise Exception("Error descargando PDF")
         print(f"{Colors.BRIGHT_BLUE}╰{'─' * 68}╯{Colors.RESET}")
-        
+
         # 9. Procesar descarga y renombrar
         print(f"\n{Colors.BRIGHT_BLUE}╭{'─' * 68}╮{Colors.RESET}")
         log("PASO 9/9: Moviendo y renombrando archivo...", "STEP")
-        archivo = esperar_descarga(Config.DOWNLOAD_FOLDER)
+        cuits_validos = {cuit_ingreso, cuit_vep}
+        archivo = esperar_descarga(Config.DOWNLOAD_FOLDER, cuits_validos, pdfs_previos)
         if not archivo:
             raise Exception("Error esperando descarga")
-        
+
         # Esperar 3 segundos adicionales para que Chrome libere el archivo
         time.sleep(3)
-        
+
         nombre_vep = generar_nombre_vep(cliente, cuit_ingreso)
-        if not mover_y_renombrar(archivo, nombre_vep):
-            raise Exception("Error moviendo archivo")
+        destino = mover_y_renombrar(archivo, nombre_vep)
+        if not destino:
+            raise Exception(f"PDF no guardado en output (quedó en Descargas: {archivo.name})")
         print(f"{Colors.BRIGHT_BLUE}╰{'─' * 68}╯{Colors.RESET}")
-        
+
+        registrar_vep(cliente, cuit_vep, tipo, fecha_hasta, "GENERADO", destino.name)
+        df.at[index, 'Estado'] = f"GENERADO {fecha_hasta}"
+
         # Limpiar error
         df.at[index, 'Error'] = ""
         
@@ -1829,6 +2142,13 @@ def procesar_cliente(bot, fila, index, df, total_clientes):
         
         log(f"Error procesando cliente: {error_msg}", "ERROR")
         df.at[index, 'Error'] = str(error_msg)  # Conversión explícita a string
+
+        if vep_iniciado:
+            # El VEP se generó o pudo generarse: queda bloqueado hasta revisarlo a mano en ARCA
+            registrar_vep(cliente, cuit_vep, tipo, fecha_hasta, "REVISAR", error_msg)
+            df.at[index, 'Error'] = f"REVISAR EN ARCA - posible VEP generado: {error_msg}"
+            df.at[index, 'Estado'] = f"REVISAR {fecha_hasta}"
+            log("⚠ VEP posiblemente generado: revisar en ARCA. No se volverá a generar automáticamente.", "WARNING")
 
 def main():
     """Función principal del bot"""
@@ -1884,14 +2204,32 @@ def main():
         
         log(f"✓ Excel cargado correctamente", "SUCCESS")
         
+        # Columna Error como texto (evita fallo al asignar '' en float64)
+        if 'Error' not in df.columns:
+            df['Error'] = ''
+        else:
+            df['Error'] = df['Error'].astype('object').where(df['Error'].notna(), '').astype(str)
+            df.loc[df['Error'] == 'nan', 'Error'] = ''
+
+        # Columna Estado: GENERADO / REVISAR / SIN OBLIGACIONES + período
+        if 'Estado' not in df.columns:
+            df['Estado'] = ''
+        else:
+            df['Estado'] = df['Estado'].astype('object').where(df['Estado'].notna(), '').astype(str)
+
         # Mostrar estadísticas
         mostrar_estadisticas(df)
         
         # 🧪 MODO PRUEBA: Configuración
         TEST_MODE = False  # Cambiar a True para probar solo un cliente
         TEST_INDEX = 0  # Primer cliente (AUT)
-        NUM_CLIENTES_PRUEBA = None  # 1 = Primer cliente, None = TODOS los clientes
+        NUM_CLIENTES_PRUEBA = None  # None = todos; o un número para lote (ej. 5)
         SOLO_CON_ERROR = False  # True = Solo reprocesar clientes con error
+        SOLO_SIN_PDF = False  # True = Solo clientes sin PDF en data/output
+        SKIP_FIRST_N = 0  # Saltar los primeros N clientes ya procesados (0 = procesar todos)
+        DELAY_ENTRE_CLIENTES = 15  # Segundos entre clientes (15s = más rápido pero seguro)
+        DELAY_INICIAL_MIN = 5  # Delay aleatorio inicial mínimo (segundos)
+        DELAY_INICIAL_MAX = 15  # Delay aleatorio inicial máximo (segundos)
         
         if TEST_MODE:
             print(f"\n{Colors.BRIGHT_YELLOW}╔{'═' * 68}╗{Colors.RESET}")
@@ -1926,8 +2264,8 @@ def main():
             
             # Guardar Excel con resultados
             log("💾 Guardando Excel con resultados...", "INFO")
-            df.to_excel(Config.EXCEL_PATH, index=False)
-            log(f"✓ Excel guardado: {Config.EXCEL_PATH}", "SUCCESS")
+            if guardar_excel(df):
+                log(f"✓ Excel guardado: {Config.EXCEL_PATH}", "SUCCESS")
             
         else:
             # 🚀 MODO PRODUCCIÓN: Procesar todos los clientes (o limitado por NUM_CLIENTES_PRUEBA)
@@ -1943,10 +2281,30 @@ def main():
                 print(f"\n{Colors.BRIGHT_CYAN}╔{'═' * 68}╗{Colors.RESET}")
                 print(f"{Colors.BRIGHT_CYAN}║{Colors.RESET} {Colors.BRIGHT_CYAN}{Colors.BOLD}{'🔄 REPROCESANDO CLIENTES CON ERROR'.center(66)}{Colors.RESET} {Colors.BRIGHT_CYAN}║{Colors.RESET}")
                 print(f"{Colors.BRIGHT_CYAN}╚{'═' * 68}╝{Colors.RESET}\n")
+            elif SOLO_SIN_PDF:
+                cuits_con_pdf = {
+                    p.stem.split('_')[-1]
+                    for p in Config.OUTPUT_DIR.glob('*.pdf')
+                }
+                mask_sin_pdf = ~df['CUIT para ingresar'].astype(str).str.strip().isin(cuits_con_pdf)
+                df_a_procesar = df[mask_sin_pdf]
+                print(f"\n{Colors.BRIGHT_CYAN}╔{'═' * 68}╗{Colors.RESET}")
+                print(f"{Colors.BRIGHT_CYAN}║{Colors.RESET} {Colors.BRIGHT_CYAN}{Colors.BOLD}{'🔄 REPROCESANDO CLIENTES SIN PDF (' + str(len(df_a_procesar)) + ')'.center(66)}{Colors.RESET} {Colors.BRIGHT_CYAN}║{Colors.RESET}")
+                print(f"{Colors.BRIGHT_CYAN}╚{'═' * 68}╝{Colors.RESET}\n")
+                if df_a_procesar.empty:
+                    log("✓ Todos los clientes ya tienen PDF generado", "SUCCESS")
+                    return
             else:
-                df_a_procesar = df.head(NUM_CLIENTES_PRUEBA) if NUM_CLIENTES_PRUEBA else df
+                # Aplicar SKIP_FIRST_N si está configurado
+                df_base = df.iloc[SKIP_FIRST_N:] if SKIP_FIRST_N > 0 else df
+                df_a_procesar = df_base.head(NUM_CLIENTES_PRUEBA) if NUM_CLIENTES_PRUEBA else df_base
                 
-                if NUM_CLIENTES_PRUEBA and NUM_CLIENTES_PRUEBA < len(df):
+                if SKIP_FIRST_N > 0:
+                    print(f"\n{Colors.BRIGHT_CYAN}╔{'═' * 68}╗{Colors.RESET}")
+                    print(f"{Colors.BRIGHT_CYAN}║{Colors.RESET} {Colors.BRIGHT_CYAN}{Colors.BOLD}{'⏭️ SALTANDO PRIMEROS ' + str(SKIP_FIRST_N) + ' CLIENTE(S) YA PROCESADO(S)'.center(62)}{Colors.RESET} {Colors.BRIGHT_CYAN}║{Colors.RESET}")
+                    print(f"{Colors.BRIGHT_CYAN}╚{'═' * 68}╝{Colors.RESET}\n")
+                
+                if NUM_CLIENTES_PRUEBA and NUM_CLIENTES_PRUEBA < len(df_base):
                     print(f"\n{Colors.BRIGHT_YELLOW}╔{'═' * 68}╗{Colors.RESET}")
                     print(f"{Colors.BRIGHT_YELLOW}║{Colors.RESET} {Colors.BRIGHT_YELLOW}{Colors.BOLD}{'🧪 MODO PRUEBA - PROCESANDO PRIMEROS ' + str(NUM_CLIENTES_PRUEBA) + ' CLIENTES'.center(62)}{Colors.RESET} {Colors.BRIGHT_YELLOW}║{Colors.RESET}")
                     print(f"{Colors.BRIGHT_YELLOW}╚{'═' * 68}╝{Colors.RESET}\n")
@@ -1960,9 +2318,31 @@ def main():
             exitosos = 0
             fallidos = 0
             sin_obligaciones = 0
+            salteados = 0
+            
+            # Mensaje sobre procesamiento por lotes
+            if NUM_CLIENTES_PRUEBA and NUM_CLIENTES_PRUEBA < len(df_a_procesar):
+                print(f"\n{Colors.BRIGHT_YELLOW}{'═' * 70}{Colors.RESET}")
+                print(f"{Colors.BRIGHT_YELLOW}{Colors.BOLD}⚠️ PROCESAMIENTO POR LOTES: {NUM_CLIENTES_PRUEBA} clientes{Colors.RESET}")
+                print(f"{Colors.BRIGHT_WHITE}  • Delay entre clientes: {DELAY_ENTRE_CLIENTES} segundos{Colors.RESET}")
+                print(f"{Colors.BRIGHT_WHITE}  • Navegador VISIBLE para evitar detección{Colors.RESET}")
+                print(f"{Colors.BRIGHT_WHITE}  • Si AFIP bloquea, cambiar IP/VPN y aumentar SKIP_FIRST_N{Colors.RESET}")
+                print(f"{Colors.BRIGHT_YELLOW}{'═' * 70}{Colors.RESET}\n")
             
             # Procesar cada cliente
             for index, fila in df_a_procesar.iterrows():
+                # Regla de oro: un VEP por CUIT/tipo/período. Si ya se inició o generó, no se toca.
+                previo = vep_ya_registrado(fila)
+                if previo:
+                    log(f"⏭️ {str(fila['Cliente']).strip()}: VEP {previo['periodo']} ya registrado "
+                        f"({previo['estado']} el {previo['fecha']}) - se saltea", "WARNING")
+                    if previo['estado'] == 'GENERADO':
+                        df.at[index, 'Estado'] = f"GENERADO {previo['periodo']}"
+                    else:
+                        df.at[index, 'Estado'] = f"REVISAR {previo['periodo']}"
+                    salteados += 1
+                    continue
+                
                 bot = None
                 error_ocurrido = False
                 try:
@@ -1972,7 +2352,7 @@ def main():
                     # Verificar si tuvo error
                     if pd.notna(df.at[index, 'Error']) and df.at[index, 'Error'] != "":
                         error_msg = str(df.at[index, 'Error'])
-                        if "no se encontraron obligaciones" in error_msg.lower():
+                        if "sin obligaciones" in error_msg.lower():
                             sin_obligaciones += 1
                         else:
                             fallidos += 1
@@ -2002,17 +2382,25 @@ def main():
                             bot.cerrar()
                             time.sleep(1)  # Esperar que se cierre completamente
                     
+                    # Guardar Excel después de cada cliente (si se corta la ejecución no se pierde el estado)
+                    guardar_excel(df)
+                    
                     # Mostrar progreso después de cada cliente
                     procesados = (list(df_a_procesar.index).index(index) + 1)  # Posición en lista de procesados
                     print(f"\n{Colors.BRIGHT_CYAN}╭{'─' * 68}╮{Colors.RESET}")
                     print(f"{Colors.BRIGHT_CYAN}│{Colors.RESET} {Colors.BOLD}📊 PROGRESO: {procesados}/{total_a_procesar} clientes procesados{Colors.RESET}".ljust(80) + f"{Colors.BRIGHT_CYAN}│{Colors.RESET}")
                     print(f"{Colors.BRIGHT_CYAN}│{Colors.RESET}   {Colors.BRIGHT_GREEN}✓ Exitosos: {exitosos}{Colors.RESET}  {Colors.BRIGHT_YELLOW}⚠ Sin obligaciones: {sin_obligaciones}{Colors.RESET}  {Colors.BRIGHT_RED}✗ Errores: {fallidos}{Colors.RESET}".ljust(80) + f"{Colors.BRIGHT_CYAN}│{Colors.RESET}")
                     print(f"{Colors.BRIGHT_CYAN}╰{'─' * 68}╯{Colors.RESET}\n")
+                    
+                    # Delay entre clientes para evitar bloqueos de AFIP
+                    if procesados < total_a_procesar:
+                        log(f"⏳ Esperando {DELAY_ENTRE_CLIENTES} segundos antes del siguiente cliente...", "INFO")
+                        time.sleep(DELAY_ENTRE_CLIENTES)
             
             # Guardar Excel con errores actualizados
             log("💾 Guardando Excel con resultados...", "INFO")
-            df.to_excel(Config.EXCEL_PATH, index=False)
-            log(f"✓ Excel guardado: {Config.EXCEL_PATH}", "SUCCESS")
+            if guardar_excel(df):
+                log(f"✓ Excel guardado: {Config.EXCEL_PATH}", "SUCCESS")
             
             # Resumen final
             print(f"\n{Colors.BRIGHT_CYAN}╔{'═' * 68}╗{Colors.RESET}")
@@ -2021,6 +2409,7 @@ def main():
             print(f"{Colors.BRIGHT_CYAN}║{Colors.RESET} {Colors.BRIGHT_GREEN}✓ Exitosos:{Colors.RESET}           {str(exitosos).ljust(47)} {Colors.BRIGHT_CYAN}║{Colors.RESET}")
             print(f"{Colors.BRIGHT_CYAN}║{Colors.RESET} {Colors.BRIGHT_YELLOW}⚠ Sin obligaciones:{Colors.RESET}   {str(sin_obligaciones).ljust(47)} {Colors.BRIGHT_CYAN}║{Colors.RESET}")
             print(f"{Colors.BRIGHT_CYAN}║{Colors.RESET} {Colors.BRIGHT_RED}✗ Errores:{Colors.RESET}            {str(fallidos).ljust(47)} {Colors.BRIGHT_CYAN}║{Colors.RESET}")
+            print(f"{Colors.BRIGHT_CYAN}║{Colors.RESET} {Colors.BRIGHT_WHITE}⏭ Ya registrados:{Colors.RESET}     {str(salteados).ljust(47)} {Colors.BRIGHT_CYAN}║{Colors.RESET}")
             print(f"{Colors.BRIGHT_CYAN}╠{'═' * 68}╣{Colors.RESET}")
             print(f"{Colors.BRIGHT_CYAN}║{Colors.RESET} {Colors.BRIGHT_WHITE}📋 TOTAL PROCESADOS:{Colors.RESET}  {str(len(df)).ljust(47)} {Colors.BRIGHT_CYAN}║{Colors.RESET}")
             print(f"{Colors.BRIGHT_CYAN}╚{'═' * 68}╝{Colors.RESET}\n")
@@ -2048,5 +2437,8 @@ def main():
         log(f"Error crítico: {e}", "ERROR")
 
 if __name__ == "__main__":
+    if sys.platform == "win32":
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
     main()
 
