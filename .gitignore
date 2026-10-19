@@ -68,3 +68,6 @@ desktop.ini
 *.bak
 *.backup
 *~
+
+# Respaldos locales de planillas de clientes
+data/input/respaldo/
